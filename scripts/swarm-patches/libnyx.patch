@@ -1,0 +1,15 @@
+diff --git a/fuzz_runner/src/nyx/qemu_process.rs b/fuzz_runner/src/nyx/qemu_process.rs
+index d63cea7..7ced10b 100644
+--- a/fuzz_runner/src/nyx/qemu_process.rs
++++ b/fuzz_runner/src/nyx/qemu_process.rs
+@@ -299,6 +299,10 @@ impl QemuProcess {
+         aux_buffer.config.timeout_usec = params.time_limit.subsec_micros();
+         aux_buffer.config.changed = 1;
+ 
++        /* A healthy QEMU-Nyx answers within the exec timeout (seconds). Turn a
++         * longer silence into an I/O error, so that a hung VM can be replaced. */
++        control.set_read_timeout(Some(time::Duration::from_secs(30))).unwrap();
++
+         return Ok(QemuProcess {
+             process: child,
+             aux: aux_buffer,

@@ -27,10 +27,15 @@ standard library; matplotlib is optional and adds a plot.
                                 --smite-dir DIR --trials 8 --hours 6
     swarm_experiment.py analyze --out OUT
 
-`run` skips finished campaigns, so it can be stopped and started again. A
-campaign with a runner that hangs or dies is thrown away and repeated with new
-AFL++ seeds. The report counts these repeats per arm, because a hang that one
-arm causes more often than another would bias the comparison.
+`run` skips finished campaigns, so it can be stopped and started again, and
+`--resume` takes the settings from an earlier run in OUT.
+
+QEMU-Nyx sometimes stops answering. The AFL++ patches in swarm-patches/ replace
+such a VM after 30 s and the runner carries on. Its last input and crash report
+are kept in the campaign's hangs/, because the hang can hide a real crash. If a
+runner still stops, the campaign is repeated with new AFL++ seeds. The report
+counts both per arm: a hang that one arm causes more often than another would
+bias the comparison.
 """
 
 import argparse
@@ -42,6 +47,7 @@ import random
 import shutil
 import signal
 import statistics
+import struct
 import subprocess
 import sys
 import time
@@ -65,6 +71,8 @@ COMPARISONS = [
     ("base-full", "swarm-oneway", "swarm vs. today's campaign"),
 ]
 ATTEMPTS = 3
+# Printed by swarm-patches/aflpp.patch for every VM it replaces.
+RECOVERED = b"NYX_RECOVERED"
 # A hung QEMU-Nyx prints the same warning forever; a healthy 6 h log stays far below this.
 MAX_LOG_BYTES = 50_000_000
 SCHEDULES = ["explore", "fast", "coe", "lin", "quad", "exploit", "rare"]
@@ -207,6 +215,9 @@ def preflight(args):
     so = mutator_path(args)
     if so.exists() and b"SMITE_IR_GENERATORS" not in so.read_bytes():
         problems.append(f"{so} was built without SMITE_IR_GENERATORS support")
+    afl = args.afl_dir / "afl-fuzz"
+    if afl.exists() and RECOVERED not in afl.read_bytes():
+        problems.append(f"{afl} was built without swarm-patches/ (see swarm_host.sh)")
     if problems and not args.skip_preflight:
         sys.exit("cannot start:\n  " + "\n  ".join(problems))
 
@@ -255,9 +266,40 @@ def check_runners(args, work, procs, elapsed):
             raise CampaignFailed(f"runner {r} hangs: no progress for {idle:.0f}s")
 
 
+def save_hangs(work):
+    """Keeps what the replaced VMs were running, and drops the Nyx workdir."""
+    workdir = work / "afl-out" / "workdir"
+    for f in sorted(workdir.glob("hang_*")):
+        (work / "hangs").mkdir(exist_ok=True)
+        data = f.read_bytes()
+        if f.name.endswith("_input"):  # Nyx payload: u32 length, then the input
+            size = struct.unpack("<I", data[:4])[0]
+            data = data[4 : 4 + size]
+        elif f.name.endswith("_aux"):  # the message follows a u16 length at 1408
+            size = struct.unpack("<H", data[1408:1410])[0]
+            data = data[1410 : 1410 + size]
+        (work / "hangs" / f.name).write_bytes(data)
+    shutil.rmtree(workdir, ignore_errors=True)
+
+
+def count_recovered(work):
+    return sum(log.read_bytes().count(RECOVERED) for log in work.glob("runner-*.log"))
+
+
+def freeze_vms(procs):
+    """Stops the first two runners' VMs, for --test-recovery."""
+    for p in procs[:2]:
+        children = Path(f"/proc/{p.pid}/task").glob("*/children")
+        vms = [int(c) for f in children for c in f.read_text().split()]
+        if not vms:
+            raise CampaignFailed(f"no VM found for process {p.pid}")
+        for vm in vms:
+            os.kill(vm, signal.SIGSTOP)
+
+
 def set_aside(work):
     """Keeps the logs and stats of a failed campaign, without its bulk."""
-    shutil.rmtree(work / "afl-out" / "workdir", ignore_errors=True)
+    save_hangs(work)
     for log in work.glob("runner-*.log"):
         if log.stat().st_size > 1_000_000:
             os.truncate(log, 1_000_000)
@@ -311,10 +353,14 @@ def run_campaign(args, campaign, final_dir, seeds):
 
         start = time.time()
         next_snap = 0.0
+        freeze_at = 20 if args.test_recovery else float("inf")
         # -V ends the runners.
         while any(p.poll() is None for p in procs):
             elapsed = time.time() - start
             check_runners(args, work, procs, elapsed)
+            if elapsed >= freeze_at:
+                freeze_vms(procs)
+                freeze_at = float("inf")
             if elapsed >= next_snap:
                 snapshot(afl_out, work / "bitmaps", args.runners, elapsed)
                 next_snap += args.snapshot_seconds
@@ -331,11 +377,19 @@ def run_campaign(args, campaign, final_dir, seeds):
             p.wait()
         for log in logs:
             log.close()
-    shutil.rmtree(afl_out / "workdir", ignore_errors=True)
+    save_hangs(work)
+    if args.test_recovery:
+        for r in range(2):
+            if RECOVERED not in (work / f"runner-{r}.log").read_bytes():
+                raise CampaignFailed(f"runner {r} did not replace its frozen VM")
     work.rename(final_dir)
 
 
 def cmd_run(args):
+    if args.resume:
+        old = json.loads((args.out / "settings.json").read_text())
+        for key in ["trials", "runners", "hours", "seed", "arms", "sync_minutes", "cores", "exec_timeout"]:  # fmt: skip
+            setattr(args, key, old[key])
     if len(args.cores) != args.runners:
         sys.exit(f"--cores must name {args.runners} cores")
     preflight(args)
@@ -452,6 +506,10 @@ def cmd_analyze(args):
     settings = json.loads((args.out / "settings.json").read_text())
     runners, end, arms = settings["runners"], settings["hours"] * 3600, settings["arms"]
     data, curves, only = {}, {}, {}
+    # Counted over all trials, also those that never finished.
+    failed = {arm: len(list(args.out.glob(f"trial-*/{arm}.failed-*"))) for arm in arms}
+    campaigns = {arm: [d for d in args.out.glob(f"trial-*/{arm}*") if not d.name.endswith(".partial")] for arm in arms}  # fmt: skip
+    recovered = {arm: sum(map(count_recovered, dirs)) for arm, dirs in campaigns.items()}
     for trial_dir in sorted(args.out.glob("trial-*")):
         for arm in arms:
             d = trial_dir / arm
@@ -465,19 +523,22 @@ def cmd_analyze(args):
                 "main": curve[-1][2],
                 "crashes": sum(int(s.get("saved_crashes", 0)) for s in stats),
                 "main_imports": int(stats[0].get("corpus_imported", 0)),
-                "failed": len(list(trial_dir.glob(f"{arm}.failed-*"))),
                 "other_imports": sum(int(s.get("corpus_imported", 0)) for s in stats[1:]),
             }  # fmt: skip
             curves.setdefault(arm, []).append(curve)
             only[arm] = only.get(arm, 0) | union
 
     lines = ["# Baseline vs. swarm", "", f"{runners} runners, {settings['hours']} h per campaign.", ""]
-    lines += ["## Arms (medians)", "", "| Arm | Trials | Final union edges | Mean edges over time | Final edges on the main | Execs | Crashes saved | Imports: main / secondaries | Failed attempts (total) |", "|---|---|---|---|---|---|---|---|---|"]  # fmt: skip
+    lines += ["## Arms (medians)", "", "| Arm | Trials | Final union edges | Mean edges over time | Final edges on the main | Execs | Crashes saved | Imports: main / secondaries | Replaced VMs (total) | Failed attempts (total) |", "|---|---|---|---|---|---|---|---|---|---|"]  # fmt: skip
     for arm in arms:
         rows = [v for (_, a), v in data.items() if a == arm]
         if rows:
             med = lambda k: statistics.median(r[k] for r in rows)
-            lines.append(f"| {arm} | {len(rows)} | {med('final'):.0f} | {med('auc'):.0f} | {med('main'):.0f} | {med('execs'):.0f} | {med('crashes'):g} | {med('main_imports'):.0f} / {med('other_imports'):.0f} | {sum(r['failed'] for r in rows)} |")  # fmt: skip
+            lines.append(f"| {arm} | {len(rows)} | {med('final'):.0f} | {med('auc'):.0f} | {med('main'):.0f} | {med('execs'):.0f} | {med('crashes'):g} | {med('main_imports'):.0f} / {med('other_imports'):.0f} | {recovered[arm]} | {failed[arm]} |")  # fmt: skip
+
+        elif failed[arm]:
+            lines.append(f"| {arm} | 0 | | | | | | | {recovered[arm]} | {failed[arm]} |")
+    lines += ["", "Totals include trials without a finished campaign. Attempts that failed before VMs were replaced ended at their first hang."]  # fmt: skip
 
     leaks = [f"{t} {a}" for (t, a), v in data.items() if a.endswith("-oneway") and v["other_imports"]]
     if leaks:
@@ -594,6 +655,8 @@ def main():
     run.add_argument("--stall-seconds", type=float, default=300, help="give up on a runner after this long without progress")
     run.add_argument("--snapshot-seconds", type=float, default=300)
     run.add_argument("--boot-timeout", type=float, default=1800)
+    run.add_argument("--resume", action="store_true", help="reuse the settings of an earlier run in --out")
+    run.add_argument("--test-recovery", action="store_true", help="freeze two VMs and check that they get replaced")
     run.add_argument("--skip-preflight", action="store_true", help=argparse.SUPPRESS)
     run.set_defaults(func=cmd_run)
 

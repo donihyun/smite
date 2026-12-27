@@ -4,6 +4,7 @@
 #   swarm_host.sh setup   install and build everything, then test Nyx with short campaigns
 #   swarm_host.sh pilot   1 trial x 3 arms x 1 h
 #   swarm_host.sh main    8 trials x 3 arms x 6 h
+#   swarm_host.sh resume NAME   test VM recovery, then finish ~/swarm/NAME
 #
 # Run it inside tmux. Every step can be repeated; finished work is skipped.
 # Everything lives in ~/swarm. System changes: apt packages, the docker and kvm
@@ -54,6 +55,12 @@ install_packages() {
     sudo usermod -aG docker,kvm "$USER"
 }
 
+# Applies a patch unless it is applied already.
+patch_once() {
+    local dir="$1" patch="$2"
+    git -C "$dir" apply --reverse --check "$patch" 2>/dev/null || git -C "$dir" apply "$patch"
+}
+
 build() {
     step "Fetching smite and AFL++"
     checkout "$SMITE" https://github.com/donihyun/smite.git "$SMITE_COMMIT"
@@ -63,10 +70,22 @@ build() {
         step "Building AFL++"
         make -C "$AFL" -j"$(nproc)" all
     fi
+    if ! grep -q NYX_RECOVERED "$AFL/afl-fuzz"; then
+        step "Patching AFL++ to replace hung VMs"
+        patch_once "$AFL" "$HERE/swarm-patches/aflpp.patch"
+        make -C "$AFL" -j"$(nproc)" afl-fuzz
+    fi
     if [ ! -e "$AFL/libnyx.so" ]; then
         step "Building Nyx"
         # The build script refuses to run when CI is set.
         (cd "$AFL/nyx_mode" && env -u CI ./build_nyx_support.sh)
+    fi
+    if [ ! -e "$AFL/libnyx.patched" ]; then
+        step "Patching libnyx to notice hung VMs"
+        patch_once "$AFL/nyx_mode/libnyx" "$HERE/swarm-patches/libnyx.patch"
+        (cd "$AFL/nyx_mode/libnyx/libnyx" && cargo build --release)
+        cp "$AFL/nyx_mode/libnyx/libnyx/target/release/liblibnyx.so" "$AFL/libnyx.so"
+        touch "$AFL/libnyx.patched"
     fi
 
     step "Building smitebot and the mutator"
@@ -104,7 +123,21 @@ setup() {
     step "SETUP OK. Next: swarm_host.sh pilot"
 }
 
-case "${1:-}" in setup | pilot | main) ;; *) sed -n '2,14s/^# \{0,1\}//p' "$0"; exit 1 ;; esac
+resume() {
+    [ -f "$ROOT/$1/settings.json" ] || { echo "No experiment in $ROOT/$1"; exit 1; }
+    build
+    enable_kvm_backdoor
+    step "Testing VM recovery, about 5 minutes"
+    rm -rf "$ROOT/recovery-test"
+    python3 "$HERE/swarm_experiment.py" run --out "$ROOT/recovery-test" --sharedir "$SHAREDIR" \
+        --afl-dir "$AFL" --smite-dir "$SMITE" --trials 1 --hours 0.05 --arms swarm-oneway \
+        --snapshot-seconds 30 --test-recovery
+    step "Recovery works. Finishing $ROOT/$1"
+    experiment "$ROOT/$1" --resume
+    step "DONE"
+}
+
+case "${1:-}" in setup | pilot | main) ;; resume) [ -n "${2:-}" ] || { echo "resume needs a name"; exit 1; } ;; *) sed -n '2,15s/^# \{0,1\}//p' "$0"; exit 1 ;; esac
 
 mkdir -p "$ROOT"
 if [ -z "${SWARM_IN_GROUPS:-}" ]; then
@@ -113,7 +146,7 @@ if [ -z "${SWARM_IN_GROUPS:-}" ]; then
     [ "$1" != setup ] || install_packages
     # New group memberships normally need a new login; sg applies them now.
     export SWARM_IN_GROUPS=1 TARGET
-    self="$(printf '%q ' "$HERE/$(basename "$0")" "$1")"
+    self="$(printf '%q ' "$HERE/$(basename "$0")" "$@")"
     exec sg docker -c "sg kvm -c $(printf '%q' "bash $self")"
 fi
 
@@ -128,4 +161,5 @@ case "$1" in
     setup) setup ;;
     pilot) enable_kvm_backdoor; experiment "$ROOT/pilot-$TARGET" --trials 1 --hours 1 ;;
     main) enable_kvm_backdoor; experiment "$ROOT/main-$TARGET" --trials 8 --hours 6 ;;
+    resume) resume "$2" ;;
 esac

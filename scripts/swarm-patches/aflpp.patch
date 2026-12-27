@@ -1,0 +1,105 @@
+diff --git a/src/afl-forkserver.c b/src/afl-forkserver.c
+index 2f76c97..3ebe51a 100644
+--- a/src/afl-forkserver.c
++++ b/src/afl-forkserver.c
+@@ -181,6 +181,9 @@ fail:
+ 
+ }
+ 
++/* Set while nyx_recover() replaces QEMU-Nyx. */
++static u8 nyx_recovering = 0;
++
+ void afl_nyx_runner_kill(afl_forkserver_t *fsrv) {
+ 
+   if (fsrv->nyx_mode) {
+@@ -1141,6 +1144,8 @@ void afl_fsrv_start(afl_forkserver_t *fsrv, char **argv,
+         NYX_PRE_FATAL(fsrv, "Error: Nyx abort occurred...");
+         break;
+       case IoError:
++        /* nyx_recover() tries again */
++        if (nyx_recovering) { return; }
+         NYX_PRE_FATAL(fsrv, "Error: QEMU-Nyx has died...");
+         break;
+       case Error:
+@@ -2659,6 +2664,67 @@ static inline void afl_fsrv_persistent_record_reset(afl_forkserver_t *fsrv) {
+ 
+ #endif
+ 
++#ifdef __linux__
++/* Replaces a hung or dead QEMU-Nyx with a fresh one that loads the existing
++   root snapshot. The input and the aux buffer (which holds the last crash
++   report) of the lost execution are kept in <workdir>/hang_<id>_<n>_*. */
++
++static void nyx_recover(afl_forkserver_t *fsrv, volatile u8 *stop_soon_p) {
++
++  static u32  recovered = 0;
++  static char no_arg[] = "";
++  char       *argv[] = {no_arg, NULL};
++
++  u8 *workdir = alloc_printf("%s/workdir", fsrv->out_dir_path);
++  u8 *aux = alloc_printf("%s/aux_buffer_%u", workdir, fsrv->nyx_id);
++  u8 *input = alloc_printf("%s/payload_%u", workdir, fsrv->nyx_id);
++
++  /* A parent would boot again and wipe the workdir the others still use. */
++  fsrv->nyx_parent = false;
++  nyx_recovering = 1;
++
++  do {
++
++    if (++recovered > 200) { FATAL("Error: QEMU-Nyx keeps dying..."); }
++
++    /* Shutdown kills QEMU and leaves a copy of its last input in workdir. */
++    fsrv->nyx_handlers->nyx_shutdown(fsrv->nyx_runner);
++    fsrv->nyx_runner = NULL;
++    free(fsrv->nyx_aux_string);
++    fsrv->nyx_aux_string = NULL;
++
++    u8 *kept_aux =
++        alloc_printf("%s/hang_%u_%u_aux", workdir, fsrv->nyx_id, recovered);
++    u8 *kept_input =
++        alloc_printf("%s/hang_%u_%u_input", workdir, fsrv->nyx_id, recovered);
++
++    if (rename(aux, kept_aux) || rename(input, kept_input)) {
++
++      WARNF("Could not keep the input of the hung QEMU-Nyx");
++
++    }
++
++    WARNF("NYX_RECOVERED: replacing a hung QEMU-Nyx, kept %s", kept_input);
++    ck_free(kept_aux);
++    ck_free(kept_input);
++
++    afl_fsrv_start(fsrv, argv, stop_soon_p, 0);
++
++    /* The replacement can hang in its first run, too. */
++
++  } while (!*stop_soon_p &&
++
++           fsrv->nyx_handlers->nyx_exec(fsrv->nyx_runner) == IoError);
++
++  nyx_recovering = 0;
++  ck_free(workdir);
++  ck_free(aux);
++  ck_free(input);
++
++}
++
++#endif
++
+ /* Execute target application, monitoring for timeouts. Return status
+    information. The called program will update afl->fsrv->trace_bits. */
+ 
+@@ -2731,7 +2797,12 @@ fsrv_run_result_t __attribute__((hot)) afl_fsrv_run_target(
+ 
+         } else {
+ 
+-          FATAL("Error: QEMU-Nyx has died...");
++          /* Report a timeout without coverage, so nothing is derived from the
++             lost execution. */
++          nyx_recover(fsrv, stop_soon_p);
++          last_timeout_value = 0;
++          memset(fsrv->trace_bits, 0, fsrv->map_size);
++          return FSRV_RUN_TMOUT;
+ 
+         }
+ 
