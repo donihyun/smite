@@ -61,9 +61,9 @@ impl AnyGenerator {
         Self::FundingFlow(FundingFlowGenerator),
     ];
 
-    /// Stable configuration name for this generator.
+    /// Name of this generator in `SMITE_IR_GENERATORS`.
     #[must_use]
-    pub const fn name(&self) -> &'static str {
+    pub fn name(&self) -> &'static str {
         match self {
             Self::AnnouncementSignatures(_) => "AnnouncementSignatures",
             Self::ChannelAnnouncement(_) => "ChannelAnnouncement",
@@ -91,14 +91,14 @@ impl AnyGenerator {
         }
     }
 
-    /// Picks a generator from `ALL` with probability proportional to its
+    /// Picks one of `generators` with probability proportional to its
     /// [`Self::weight`].
     ///
     /// # Panics
     ///
     /// Panics if every generator has a weight of zero.
-    pub fn choose(rng: &mut impl Rng) -> Self {
-        *Self::ALL
+    pub fn choose(generators: &[Self], rng: &mut impl Rng) -> Self {
+        *generators
             .choose_weighted(rng, Self::weight)
             .expect("at least one generator must have non-zero weight")
     }
