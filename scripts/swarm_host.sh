@@ -4,6 +4,8 @@
 #   swarm_host.sh setup   install and build everything, then test Nyx with short campaigns
 #   swarm_host.sh pilot   1 trial x 3 arms x 1 h
 #   swarm_host.sh main    8 trials x 3 arms x 6 h
+#   swarm_host.sh restore-test   25 min: does Nyx miss pages when it restores a snapshot?
+#   swarm_host.sh overnight   the restore test, then 4 trials x 2 arms x 1 h in ~/swarm/verified
 #   swarm_host.sh resume NAME   test VM recovery, then finish ~/swarm/NAME
 #
 # Run it inside tmux. Every step can be repeated; finished work is skipped.
@@ -88,6 +90,13 @@ build() {
         touch "$AFL/libnyx.patched"
     fi
 
+    if [ ! -e "$AFL/qemu-nyx.patched" ]; then
+        step "Patching QEMU-Nyx to verify snapshot restores, a few minutes"
+        patch_once "$AFL/nyx_mode/QEMU-Nyx" "$HERE/swarm-patches/qemu-nyx.patch"
+        (cd "$AFL/nyx_mode/QEMU-Nyx" && NO_LTO=1 ./compile_qemu_nyx.sh static) >"$ROOT/qemu-build.log" 2>&1
+        touch "$AFL/qemu-nyx.patched"
+    fi
+
     step "Building smitebot and the mutator"
     (cd "$SMITE" && cargo build --release -p smitebot -p smite-ir-mutator)
     cat >"$CONFIG" <<TOML
@@ -137,7 +146,29 @@ resume() {
     step "DONE"
 }
 
-case "${1:-}" in setup | pilot | main) ;; resume) [ -n "${2:-}" ] || { echo "resume needs a name"; exit 1; } ;; *) sed -n '2,15s/^# \{0,1\}//p' "$0"; exit 1 ;; esac
+restore_test() {
+    build
+    enable_kvm_backdoor
+    step "Testing snapshot restores, about 30 minutes"
+    rm -rf "$ROOT/restore-test"
+    python3 "$HERE/swarm_experiment.py" run --out "$ROOT/restore-test" --sharedir "$SHAREDIR" \
+        --afl-dir "$AFL" --smite-dir "$SMITE" --trials 1 --hours "${TEST_HOURS:-0.4}" \
+        --snapshot-seconds 60 --arms base-oneway --test-restore
+    step "RESTORE TEST PASSED"
+}
+
+overnight() {
+    restore_test
+    # One trial at a time, so that a report exists after every pair.
+    local trial
+    for trial in 1 2 3 4; do
+        experiment "$ROOT/verified" --trials "$trial" --hours "${HOURS_EACH:-1}" --arms base-oneway,swarm-oneway ||
+            echo "Trial $trial is incomplete"
+    done
+    step "DONE. Report: $ROOT/verified/report.md"
+}
+
+case "${1:-}" in setup | pilot | main | restore-test | overnight) ;; resume) [ -n "${2:-}" ] || { echo "resume needs a name"; exit 1; } ;; *) sed -n '2,17s/^# \{0,1\}//p' "$0"; exit 1 ;; esac
 
 mkdir -p "$ROOT"
 if [ -z "${SWARM_IN_GROUPS:-}" ]; then
@@ -162,4 +193,6 @@ case "$1" in
     pilot) enable_kvm_backdoor; experiment "$ROOT/pilot-$TARGET" --trials 1 --hours 1 ;;
     main) enable_kvm_backdoor; experiment "$ROOT/main-$TARGET" --trials 8 --hours 6 ;;
     resume) resume "$2" ;;
+    restore-test) restore_test ;;
+    overnight) overnight ;;
 esac

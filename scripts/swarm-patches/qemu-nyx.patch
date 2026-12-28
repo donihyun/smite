@@ -1,0 +1,279 @@
+diff --git a/nyx/Makefile.objs b/nyx/Makefile.objs
+index bf485bbe0a..c2c86d8218 100644
+--- a/nyx/Makefile.objs
++++ b/nyx/Makefile.objs
+@@ -25,6 +25,7 @@ snapshot/block/block_cow.o \
+ snapshot/memory/shadow_memory.o \
+ snapshot/memory/nyx_fdl_user.o \
+ snapshot/memory/block_list.o \
++snapshot/memory/verify.o \
+ snapshot/memory/backend/nyx_debug.o \
+ snapshot/memory/backend/nyx_fdl.o \
+ snapshot/memory/backend/nyx_dirty_ring.o \
+diff --git a/nyx/fast_vm_reload.c b/nyx/fast_vm_reload.c
+index d21cf05367..da57ec2ace 100644
+--- a/nyx/fast_vm_reload.c
++++ b/nyx/fast_vm_reload.c
+@@ -62,6 +62,7 @@ along with QEMU-PT.  If not, see <http://www.gnu.org/licenses/>.
+ #include "nyx/snapshot/memory/backend/nyx_debug.h"
+ #include "nyx/snapshot/memory/block_list.h"
+ #include "nyx/snapshot/memory/shadow_memory.h"
++#include "nyx/snapshot/memory/verify.h"
+ 
+ FastReloadMemoryMode mode = RELOAD_MEMORY_MODE_DEBUG;
+ 
+@@ -81,6 +82,9 @@ static void fast_snapshot_init_operation(fast_reload_t *self,
+     } else {
+         self->device_state        = nyx_device_state_init();
+         self->shadow_memory_state = shadow_memory_init();
++        if (mode == RELOAD_MEMORY_MODE_DIRTY_RING) {
++            nyx_verify_map_ram(self->shadow_memory_state, self->blocklist);
++        }
+     }
+ 
+     if (!pre_snapshot) {
+@@ -164,6 +168,11 @@ static void fast_snapshot_restore_operation(fast_reload_t *self)
+     num_dirty_pages += nyx_snapshot_user_fdl_restore(self->fdl_user_state,
+                                                      self->shadow_memory_state,
+                                                      self->blocklist);
++    if (mode == RELOAD_MEMORY_MODE_DIRTY_RING &&
++        !self->shadow_memory_state->incremental_enabled)
++    {
++        nyx_verify_restore(self->shadow_memory_state, self->blocklist);
++    }
+     GET_GLOBAL_STATE()->num_dirty_pages = num_dirty_pages;
+ }
+ 
+diff --git a/nyx/snapshot/memory/backend/nyx_dirty_ring.c b/nyx/snapshot/memory/backend/nyx_dirty_ring.c
+index 4c5a787ce5..883178f243 100644
+--- a/nyx/snapshot/memory/backend/nyx_dirty_ring.c
++++ b/nyx/snapshot/memory/backend/nyx_dirty_ring.c
+@@ -6,6 +6,7 @@
+ #include "nyx/helpers.h"
+ #include "nyx/snapshot/helper.h"
+ #include "nyx/snapshot/memory/backend/nyx_dirty_ring.h"
++#include "nyx/snapshot/memory/verify.h"
+ 
+ #include "sysemu/kvm.h"
+ #include "sysemu/kvm_int.h"
+@@ -28,6 +29,27 @@ uint32_t              kvm_dirty_gfns_index       = 0;
+ uint32_t              kvm_dirty_gfns_index_mask  = 0;
+ 
+ 
++/* Since Linux 6.17, KVM_RESET_DIRTY_RINGS returns early when a signal is
++ * pending. It can then drop pages that it already took from the ring, and never
++ * report them again. Block signals, so that this can't happen. */
++static int reset_dirty_rings(int vm_fd)
++{
++    static int unblocked = -1;
++    sigset_t   all, old;
++
++    if (unblocked < 0) {
++        unblocked = getenv("NYX_RESET_UNBLOCKED") != NULL; /* for comparison */
++    }
++    if (unblocked) {
++        return ioctl(vm_fd, KVM_RESET_DIRTY_RINGS, 0);
++    }
++    sigfillset(&all);
++    pthread_sigmask(SIG_SETMASK, &all, &old);
++    int ret = ioctl(vm_fd, KVM_RESET_DIRTY_RINGS, 0);
++    pthread_sigmask(SIG_SETMASK, &old, NULL);
++    return ret;
++}
++
+ static int vm_enable_dirty_ring(int vm_fd, uint32_t ring_size)
+ {
+     struct kvm_enable_cap cap = { 0 };
+@@ -145,7 +167,7 @@ static void dirty_ring_flush_and_collect(nyx_dirty_ring_t *self,
+         kvm_dirty_gfns_index++;
+     }
+ 
+-    int ret = ioctl(vm_fd, KVM_RESET_DIRTY_RINGS, 0);
++    int ret = reset_dirty_rings(vm_fd);
+     assert(ret == cleared);
+ }
+ 
+@@ -172,7 +194,7 @@ static void dirty_ring_flush(int vm_fd)
+         kvm_dirty_gfns_index++;
+     }
+ 
+-    int ret = ioctl(vm_fd, KVM_RESET_DIRTY_RINGS, 0);
++    int ret = reset_dirty_rings(vm_fd);
+     assert(ret == cleared);
+ }
+ 
+@@ -314,6 +336,7 @@ static uint32_t restore_memory(nyx_dirty_ring_t          *self,
+                 memcpy(host_addr, snapshot_addr, TARGET_PAGE_SIZE);
+ 
+                 clear_bit(gfn, (void *)kvm_region_slot->bitmap);
++                nyx_verify_tracked(kvm_region_slot->region_id, entry_offset_addr >> 12);
+                 num_dirty_pages++;
+             }
+             kvm_region_slot->stack_ptr = 0;
+diff --git a/nyx/snapshot/memory/verify.c b/nyx/snapshot/memory/verify.c
+new file mode 100644
+index 0000000000..9e82b88fcd
+--- /dev/null
++++ b/nyx/snapshot/memory/verify.c
+@@ -0,0 +1,138 @@
++#include "qemu/osdep.h"
++
++#include "nyx/snapshot/memory/verify.h"
++
++#define PAGE           4096UL
++#define PM_PRESENT     (1ULL << 63)
++#define PM_SWAPPED     (1ULL << 62)
++#define PM_FILE        (1ULL << 61) /* file page or shared memory */
++#define CHUNK          4096         /* pagemap entries per read */
++#define MAX_REGIONS    10
++#define MAX_REPORTS    300
++#define SUMMARY_EVERY  500
++
++static uint32_t *last_tracked[MAX_REGIONS]; /* run in which a page was reported */
++static uint8_t  *was_missed[MAX_REGIONS];
++static uint32_t  run = 1;
++
++static uint64_t now_us(void)
++{
++    struct timespec t;
++    clock_gettime(CLOCK_MONOTONIC, &t);
++    return t.tv_sec * 1000000ULL + t.tv_nsec / 1000;
++}
++
++void nyx_verify_map_ram(shadow_memory_t *shadow, snapshot_page_blocklist_t *blocklist)
++{
++    for (uint8_t i = 0; i < shadow->ram_regions_num; i++) {
++        ram_region_t *r     = &shadow->ram_regions[i];
++        uint64_t      start = 0;
++
++        /* Pages on the blocklist are shared with the fuzzer. Leave them. */
++        for (uint64_t off = 0; off <= r->size; off += PAGE) {
++            if (off < r->size &&
++                !snapshot_page_blocklist_check_phys_addr(blocklist, r->base + off))
++            {
++                continue;
++            }
++            if (off > start) {
++                void *p = mmap(r->host_region_ptr + start, off - start,
++                               PROT_READ | PROT_WRITE | PROT_EXEC,
++                               MAP_PRIVATE | MAP_FIXED, shadow->snapshot_ptr_fd,
++                               r->offset + start);
++                assert(p != MAP_FAILED);
++            }
++            start = off + PAGE;
++        }
++    }
++}
++
++void nyx_verify_tracked(uint8_t region, uint64_t pfn)
++{
++    if (last_tracked[region]) {
++        last_tracked[region][pfn] = run;
++    }
++}
++
++uint32_t nyx_verify_restore(shadow_memory_t *shadow, snapshot_page_blocklist_t *blocklist)
++{
++    static int      pagemap = -1;
++    static uint32_t reports, bad_runs;
++    static uint64_t bad_pages, distinct_pages, checked_pages, spent_us;
++    static uint64_t entries[CHUNK];
++
++    uint64_t begin = now_us();
++    uint32_t missed = 0, fresh = 0, checked = 0;
++    char     list[1024] = "";
++    size_t   used       = 0;
++
++    if (pagemap < 0) {
++        pagemap = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
++        assert(pagemap >= 0);
++        for (uint8_t i = 0; i < shadow->ram_regions_num; i++) {
++            last_tracked[i] = calloc(shadow->ram_regions[i].size / PAGE, 4);
++            was_missed[i]   = calloc(shadow->ram_regions[i].size / PAGE, 1);
++            assert(last_tracked[i] && was_missed[i]);
++        }
++    }
++
++    for (uint8_t i = 0; i < shadow->ram_regions_num; i++) {
++        ram_region_t *r     = &shadow->ram_regions[i];
++        uint64_t      pages = r->size / PAGE;
++
++        for (uint64_t first = 0; first < pages; first += CHUNK) {
++            uint64_t n    = MIN(CHUNK, pages - first);
++            uint64_t from = (uint64_t)r->host_region_ptr / PAGE + first;
++            assert(pread(pagemap, entries, n * 8, from * 8) == n * 8);
++
++            for (uint64_t k = 0; k < n; k++) {
++                uint64_t pfn  = first + k;
++                void    *host = r->host_region_ptr + pfn * PAGE;
++                void    *snap = r->snapshot_region_ptr + pfn * PAGE;
++
++                if (!(entries[k] & (PM_PRESENT | PM_SWAPPED)) || (entries[k] & PM_FILE)) {
++                    continue;
++                }
++                if (snapshot_page_blocklist_check_phys_addr(blocklist, r->base + pfn * PAGE)) {
++                    continue;
++                }
++                checked++;
++                if (!memcmp(host, snap, PAGE)) {
++                    continue;
++                }
++                memcpy(host, snap, PAGE);
++                missed++;
++                if (!was_missed[i][pfn]) {
++                    was_missed[i][pfn] = 1;
++                    fresh++;
++                    if (used < sizeof(list) - 40) {
++                        used += snprintf(list + used, sizeof(list) - used, " %lx:%u",
++                                         (r->base / PAGE) + pfn, last_tracked[i][pfn]);
++                    }
++                }
++            }
++        }
++    }
++
++    checked_pages += checked;
++    spent_us += now_us() - begin;
++    if (missed) {
++        bad_runs++;
++        bad_pages += missed;
++        distinct_pages += fresh;
++    }
++    /* Each entry is a page frame and the last run that reported it (0: none). */
++    if (fresh && reports++ < MAX_REPORTS) {
++        fprintf(stderr, "[QEMU-NYX] NYX_MISSED run=%u pages=%u new=%u:%s\n", run,
++                missed, fresh, list);
++    }
++    if (run % SUMMARY_EVERY == 0) {
++        fprintf(stderr,
++                "[QEMU-NYX] NYX_VERIFY runs=%u bad_runs=%u bad_pages=%lu "
++                "distinct=%lu checked=%lu us=%lu\n",
++                run, bad_runs, bad_pages, distinct_pages, checked_pages / run,
++                spent_us / run);
++    }
++    run++;
++    return missed;
++}
+diff --git a/nyx/snapshot/memory/verify.h b/nyx/snapshot/memory/verify.h
+new file mode 100644
+index 0000000000..99a8e51f0a
+--- /dev/null
++++ b/nyx/snapshot/memory/verify.h
+@@ -0,0 +1,17 @@
++#pragma once
++
++#include "nyx/snapshot/memory/block_list.h"
++#include "nyx/snapshot/memory/shadow_memory.h"
++#include <stdint.h>
++
++/* Maps guest RAM as a private copy of the snapshot, as VMs that load a
++ * snapshot already do. Afterwards only pages written since the snapshot are
++ * anonymous, which is what nyx_verify_restore() checks. */
++void nyx_verify_map_ram(shadow_memory_t *shadow, snapshot_page_blocklist_t *blocklist);
++
++/* Remembers that the dirty ring reported a page in this run. */
++void nyx_verify_tracked(uint8_t region, uint64_t pfn);
++
++/* Compares every page written since the snapshot with the snapshot, restores
++ * those that dirty tracking missed and returns their number. */
++uint32_t nyx_verify_restore(shadow_memory_t *shadow, snapshot_page_blocklist_t *blocklist);

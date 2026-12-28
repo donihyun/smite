@@ -44,6 +44,7 @@ import itertools
 import json
 import os
 import random
+import re
 import shutil
 import signal
 import statistics
@@ -73,6 +74,7 @@ COMPARISONS = [
 ATTEMPTS = 3
 # Printed by swarm-patches/aflpp.patch for every VM it replaces.
 RECOVERED = b"NYX_RECOVERED"
+VERIFIED = b"NYX_VERIFY"
 # A hung QEMU-Nyx prints the same warning forever; a healthy 6 h log stays far below this.
 MAX_LOG_BYTES = 50_000_000
 SCHEDULES = ["explore", "fast", "coe", "lin", "quad", "exploit", "rare"]
@@ -179,6 +181,8 @@ def runner_command(args, campaign, runner, afl_out, seeds):
     env["AFL_SYNC_TIME"] = str(args.sync_minutes)
     if campaign["oneway"] and runner != 0:
         env["AFL_NO_SYNC"] = "1"
+    if args.test_restore and runner >= args.runners // 2:
+        env["NYX_RESET_UNBLOCKED"] = "1"
     if campaign["generators"]:
         env["SMITE_IR_GENERATORS"] = ",".join(campaign["generators"][runner])
     cmd = [
@@ -218,6 +222,9 @@ def preflight(args):
     afl = args.afl_dir / "afl-fuzz"
     if afl.exists() and RECOVERED not in afl.read_bytes():
         problems.append(f"{afl} was built without swarm-patches/ (see swarm_host.sh)")
+    qemu = args.afl_dir / "nyx_mode/QEMU-Nyx/x86_64-softmmu/qemu-system-x86_64"
+    if not qemu.exists() or VERIFIED not in qemu.read_bytes():
+        problems.append(f"{qemu} is missing or was built without swarm-patches/")
     if problems and not args.skip_preflight:
         sys.exit("cannot start:\n  " + "\n  ".join(problems))
 
@@ -286,6 +293,49 @@ def count_recovered(work):
     return sum(log.read_bytes().count(RECOVERED) for log in work.glob("runner-*.log"))
 
 
+def restore_stats(log):
+    """Sums (restores, restores that missed pages, missed pages, distinct pages) over a runner's VMs."""
+    total, last = [0] * 4, [0] * 4
+    pattern = rb"NYX_VERIFY runs=(\d+) bad_runs=(\d+) bad_pages=(\d+) distinct=(\d+)"
+    for m in re.finditer(pattern, log.read_bytes()):
+        now = [int(x) for x in m.groups()]
+        if now[0] <= last[0]:  # a new VM starts counting again
+            total = [a + b for a, b in zip(total, last)]
+        last = now
+    return [a + b for a, b in zip(total, last)]
+
+
+def print_restore_test(args, campaign_dir):
+    print("\nSnapshot restores that missed pages (all were repaired):")
+    bad = {True: 0, False: 0}
+    problems = []
+    for r in range(args.runners):
+        log = campaign_dir / f"runner-{r}.log"
+        runs, bad_runs, pages, distinct = restore_stats(log)
+        blocked = r < args.runners // 2
+        bad[blocked] += bad_runs
+        replaced = log.read_bytes().count(RECOVERED)
+        if not runs:
+            problems.append(f"runner {r} did not verify its restores")
+        if replaced:
+            problems.append(f"runner {r} still had {replaced} hung VMs")
+        print(
+            f"  runner {r}, kernel workaround {'on ' if blocked else 'off'}: {bad_runs} of {runs} restores, "
+            f"{pages} pages ({distinct} distinct), {replaced} VMs replaced"
+        )
+        found = [line for line in log.read_text(errors="replace").splitlines() if "NYX_MISSED" in line]
+        for line in found[:3]:
+            print("    " + line[line.index("NYX_MISSED") :][:300])
+    if bad[False] and not bad[True]:
+        print("The kernel bug causes the missed pages, and the workaround stops them.")
+    elif bad[True]:
+        print("Pages are also missed with the workaround, so there is another cause.")
+    else:
+        print("No page was missed, so this run does not show the cause.")
+    if problems:
+        sys.exit("restore test failed: " + "; ".join(problems))
+
+
 def freeze_vms(procs):
     """Stops the first two runners' VMs, for --test-recovery."""
     for p in procs[:2]:
@@ -302,7 +352,8 @@ def set_aside(work):
     save_hangs(work)
     for log in work.glob("runner-*.log"):
         if log.stat().st_size > 1_000_000:
-            os.truncate(log, 1_000_000)
+            kept = [line for line in log.read_bytes().splitlines(True) if b"NOT IN FUZZING LOOP" not in line]
+            log.write_bytes(b"".join(kept))
     n = 1
     while (dest := work.with_name(work.name.replace(".partial", f".failed-{n}"))).exists():
         n += 1
@@ -433,6 +484,8 @@ def cmd_run(args):
                 print(f"{name}: attempt {attempt} failed, {error}. Kept in {kept}", flush=True)
         else:
             sys.exit(f"{name}: failed {ATTEMPTS} times, stopping")
+        if args.test_restore:
+            print_restore_test(args, final_dir)
 
 
 # ---------------------------------------------------------------- analyze
@@ -509,6 +562,7 @@ def cmd_analyze(args):
     # Counted over all trials, also those that never finished.
     failed = {arm: len(list(args.out.glob(f"trial-*/{arm}.failed-*"))) for arm in arms}
     campaigns = {arm: [d for d in args.out.glob(f"trial-*/{arm}*") if not d.name.endswith(".partial")] for arm in arms}  # fmt: skip
+    repaired = {arm: sum(restore_stats(log)[1] for d in dirs for log in d.glob("runner-*.log")) for arm, dirs in campaigns.items()}  # fmt: skip
     recovered = {arm: sum(map(count_recovered, dirs)) for arm, dirs in campaigns.items()}
     for trial_dir in sorted(args.out.glob("trial-*")):
         for arm in arms:
@@ -529,15 +583,15 @@ def cmd_analyze(args):
             only[arm] = only.get(arm, 0) | union
 
     lines = ["# Baseline vs. swarm", "", f"{runners} runners, {settings['hours']} h per campaign.", ""]
-    lines += ["## Arms (medians)", "", "| Arm | Trials | Final union edges | Mean edges over time | Final edges on the main | Execs | Crashes saved | Imports: main / secondaries | Replaced VMs (total) | Failed attempts (total) |", "|---|---|---|---|---|---|---|---|---|---|"]  # fmt: skip
+    lines += ["## Arms (medians)", "", "| Arm | Trials | Final union edges | Mean edges over time | Final edges on the main | Execs | Crashes saved | Imports: main / secondaries | Restores that missed pages, repaired (total) | Replaced VMs (total) | Failed attempts (total) |", "|---|---|---|---|---|---|---|---|---|---|---|"]  # fmt: skip
     for arm in arms:
         rows = [v for (_, a), v in data.items() if a == arm]
         if rows:
             med = lambda k: statistics.median(r[k] for r in rows)
-            lines.append(f"| {arm} | {len(rows)} | {med('final'):.0f} | {med('auc'):.0f} | {med('main'):.0f} | {med('execs'):.0f} | {med('crashes'):g} | {med('main_imports'):.0f} / {med('other_imports'):.0f} | {recovered[arm]} | {failed[arm]} |")  # fmt: skip
+            lines.append(f"| {arm} | {len(rows)} | {med('final'):.0f} | {med('auc'):.0f} | {med('main'):.0f} | {med('execs'):.0f} | {med('crashes'):g} | {med('main_imports'):.0f} / {med('other_imports'):.0f} | {repaired[arm]} | {recovered[arm]} | {failed[arm]} |")  # fmt: skip
 
         elif failed[arm]:
-            lines.append(f"| {arm} | 0 | | | | | | | {recovered[arm]} | {failed[arm]} |")
+            lines.append(f"| {arm} | 0 | | | | | | | {repaired[arm]} | {recovered[arm]} | {failed[arm]} |")
     lines += ["", "Totals include trials without a finished campaign. Attempts that failed before VMs were replaced ended at their first hang."]  # fmt: skip
 
     leaks = [f"{t} {a}" for (t, a), v in data.items() if a.endswith("-oneway") and v["other_imports"]]
@@ -657,6 +711,7 @@ def main():
     run.add_argument("--boot-timeout", type=float, default=1800)
     run.add_argument("--resume", action="store_true", help="reuse the settings of an earlier run in --out")
     run.add_argument("--test-recovery", action="store_true", help="freeze two VMs and check that they get replaced")
+    run.add_argument("--test-restore", action="store_true", help="turn the kernel workaround off in half of the runners and compare")
     run.add_argument("--skip-preflight", action="store_true", help=argparse.SUPPRESS)
     run.set_defaults(func=cmd_run)
 
