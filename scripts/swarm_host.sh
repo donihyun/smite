@@ -57,12 +57,6 @@ install_packages() {
     sudo usermod -aG docker,kvm "$USER"
 }
 
-# Applies a patch unless it is applied already.
-patch_once() {
-    local dir="$1" patch="$2"
-    git -C "$dir" apply --reverse --check "$patch" 2>/dev/null || git -C "$dir" apply "$patch"
-}
-
 # Whether the build that wrote this stamp used another version of the patch.
 outdated() {
     [ "$(cat "$1" 2>/dev/null)" != "$(sha256sum <"$2")" ]
@@ -97,12 +91,12 @@ build() {
         # The build script refuses to run when CI is set.
         (cd "$AFL/nyx_mode" && env -u CI ./build_nyx_support.sh)
     fi
-    if [ ! -e "$AFL/libnyx.patched" ]; then
-        step "Patching libnyx to notice hung VMs"
-        patch_once "$AFL/nyx_mode/libnyx" "$HERE/swarm-patches/libnyx.patch"
+    if outdated "$AFL/libnyx.patched" "$HERE/swarm-patches/libnyx.patch"; then
+        step "Patching libnyx to notice hung VMs and avoid the dirty ring bug"
+        repatch "$AFL/nyx_mode/libnyx" "$HERE/swarm-patches/libnyx.patch"
         (cd "$AFL/nyx_mode/libnyx/libnyx" && cargo build --release)
         cp "$AFL/nyx_mode/libnyx/libnyx/target/release/liblibnyx.so" "$AFL/libnyx.so"
-        touch "$AFL/libnyx.patched"
+        sha256sum <"$HERE/swarm-patches/libnyx.patch" >"$AFL/libnyx.patched"
     fi
 
     if outdated "$AFL/qemu-nyx.patched" "$HERE/swarm-patches/qemu-nyx.patch"; then

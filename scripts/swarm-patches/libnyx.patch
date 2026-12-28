@@ -1,3 +1,19 @@
+diff --git a/fuzz_runner/src/nyx/params.rs b/fuzz_runner/src/nyx/params.rs
+index f837513..9326f0a 100644
+--- a/fuzz_runner/src/nyx/params.rs
++++ b/fuzz_runner/src/nyx/params.rs
+@@ -43,7 +43,10 @@ impl QemuParams {
+                 cmd.push(x.ramfs.to_string());
+         
+                 cmd.push("-append".to_string());
+-                cmd.push("nokaslr oops=panic nopti ignore_rlimit_data".to_string());
++                /* KVM before Linux commit 8edb2a45c382 can leave a hole in the dirty
++                 * ring when it updates the guest's steal time while it pushes. QEMU
++                 * stops at the hole and misses all later dirty pages. */
++                cmd.push("nokaslr oops=panic nopti ignore_rlimit_data no-steal-acc".to_string());
+             },
+             FuzzRunnerConfig::QemuSnapshot(x) => {
+                 cmd.push(x.qemu_binary.to_string());
 diff --git a/fuzz_runner/src/nyx/qemu_process.rs b/fuzz_runner/src/nyx/qemu_process.rs
 index d63cea7..7ced10b 100644
 --- a/fuzz_runner/src/nyx/qemu_process.rs
