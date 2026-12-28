@@ -11,7 +11,7 @@ index bf485bbe0a..c2c86d8218 100644
  snapshot/memory/backend/nyx_fdl.o \
  snapshot/memory/backend/nyx_dirty_ring.o \
 diff --git a/nyx/fast_vm_reload.c b/nyx/fast_vm_reload.c
-index d21cf05367..da57ec2ace 100644
+index d21cf05367..bf432b749d 100644
 --- a/nyx/fast_vm_reload.c
 +++ b/nyx/fast_vm_reload.c
 @@ -62,6 +62,7 @@ along with QEMU-PT.  If not, see <http://www.gnu.org/licenses/>.
@@ -32,20 +32,27 @@ index d21cf05367..da57ec2ace 100644
      }
  
      if (!pre_snapshot) {
-@@ -164,6 +168,11 @@ static void fast_snapshot_restore_operation(fast_reload_t *self)
+@@ -164,6 +168,18 @@ static void fast_snapshot_restore_operation(fast_reload_t *self)
      num_dirty_pages += nyx_snapshot_user_fdl_restore(self->fdl_user_state,
                                                       self->shadow_memory_state,
                                                       self->blocklist);
 +    if (mode == RELOAD_MEMORY_MODE_DIRTY_RING &&
 +        !self->shadow_memory_state->incremental_enabled)
 +    {
-+        nyx_verify_restore(self->shadow_memory_state, self->blocklist);
++        if (nyx_verify_restore(self->shadow_memory_state, self->blocklist)) {
++            /* Dirty tracking doesn't recover once it missed pages, and the guest
++             * can crash even when they are repaired. AFL++ replaces this VM and
++             * discards the execution. */
++            nyx_dirty_ring_dump(self->dirty_ring_state);
++            fprintf(stderr, "[QEMU-NYX] NYX_GIVEUP: restore missed pages\n");
++            _exit(1);
++        }
 +    }
      GET_GLOBAL_STATE()->num_dirty_pages = num_dirty_pages;
  }
  
 diff --git a/nyx/snapshot/memory/backend/nyx_dirty_ring.c b/nyx/snapshot/memory/backend/nyx_dirty_ring.c
-index 4c5a787ce5..883178f243 100644
+index 4c5a787ce5..e427025317 100644
 --- a/nyx/snapshot/memory/backend/nyx_dirty_ring.c
 +++ b/nyx/snapshot/memory/backend/nyx_dirty_ring.c
 @@ -6,6 +6,7 @@
@@ -110,12 +117,65 @@ index 4c5a787ce5..883178f243 100644
                  num_dirty_pages++;
              }
              kvm_region_slot->stack_ptr = 0;
+@@ -401,3 +424,38 @@ void nyx_snapshot_nyx_dirty_ring_flush_and_collect(nyx_dirty_ring_t *self,
+     dirty_ring_flush_and_collect(self, shadow_memory_state, blocklist,
+                                  kvm_get_vm_fd(kvm_state));
+ }
++
++void nyx_dirty_ring_dump(nyx_dirty_ring_t *self)
++{
++    uint32_t           size = kvm_dirty_gfns_index_mask + 1, count[4] = { 0 };
++    int64_t            next = -1;
++    KVMMemoryListener *kml  = kvm_get_kml(0);
++
++    for (uint32_t i = 0; i < size; i++) {
++        uint32_t at = (kvm_dirty_gfns_index + i) & kvm_dirty_gfns_index_mask;
++        count[kvm_dirty_gfns[at].flags & 3]++;
++        if (next < 0 && (kvm_dirty_gfns[at].flags & 3)) {
++            next = i;
++        }
++    }
++    fprintf(stderr,
++            "[QEMU-NYX] NYX_RING index=%u size=%u empty=%u dirty=%u reset=%u both=%u "
++            "next_used=%ld\n",
++            kvm_dirty_gfns_index, size, count[0], count[1], count[2], count[3], next);
++
++    for (int i = 0; i < kvm_get_max_memslots(); i++) {
++        KVMSlot *mem   = &kml->slots[i];
++        bool     known = i < self->kvm_region_slots_num;
++
++        if (!mem->memory_size && !known) {
++            continue;
++        }
++        fprintf(stderr,
++                "[QEMU-NYX] NYX_SLOT %d id=%d start=%lx size=%lx flags=%x "
++                "nyx: enabled=%d region=%d offset=%lx\n",
++                i, mem->slot, (uint64_t)mem->start_addr, (uint64_t)mem->memory_size,
++                mem->flags, known ? self->kvm_region_slots[i].enabled : -1,
++                known ? self->kvm_region_slots[i].region_id : -1,
++                known ? self->kvm_region_slots[i].region_offset : 0UL);
++    }
++}
+diff --git a/nyx/snapshot/memory/backend/nyx_dirty_ring.h b/nyx/snapshot/memory/backend/nyx_dirty_ring.h
+index bfe777846f..c5a09ceee1 100644
+--- a/nyx/snapshot/memory/backend/nyx_dirty_ring.h
++++ b/nyx/snapshot/memory/backend/nyx_dirty_ring.h
+@@ -45,6 +45,9 @@ void nyx_snapshot_nyx_dirty_ring_save_root_pages(nyx_dirty_ring_t *self,
+                                                  shadow_memory_t *shadow_memory_state,
+                                                  snapshot_page_blocklist_t *blocklist);
+ 
++/* Prints the state of the ring and the memory slots. */
++void nyx_dirty_ring_dump(nyx_dirty_ring_t *self);
++
+ void nyx_snapshot_nyx_dirty_ring_flush(void);
+ 
+ void nyx_snapshot_nyx_dirty_ring_flush_and_collect(nyx_dirty_ring_t *self,
 diff --git a/nyx/snapshot/memory/verify.c b/nyx/snapshot/memory/verify.c
 new file mode 100644
-index 0000000000..9e82b88fcd
+index 0000000000..07eea01d07
 --- /dev/null
 +++ b/nyx/snapshot/memory/verify.c
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,146 @@
 +#include "qemu/osdep.h"
 +
 +#include "nyx/snapshot/memory/verify.h"
@@ -178,6 +238,7 @@ index 0000000000..9e82b88fcd
 +    static uint32_t reports, bad_runs;
 +    static uint64_t bad_pages, distinct_pages, checked_pages, spent_us;
 +    static uint64_t entries[CHUNK];
++    static uint32_t test_run;
 +
 +    uint64_t begin = now_us();
 +    uint32_t missed = 0, fresh = 0, checked = 0;
@@ -187,6 +248,9 @@ index 0000000000..9e82b88fcd
 +    if (pagemap < 0) {
 +        pagemap = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
 +        assert(pagemap >= 0);
++        if (getenv("NYX_TEST_MISS")) { /* pretend to miss a page in this run */
++            test_run = atoi(getenv("NYX_TEST_MISS"));
++        }
 +        for (uint8_t i = 0; i < shadow->ram_regions_num; i++) {
 +            last_tracked[i] = calloc(shadow->ram_regions[i].size / PAGE, 4);
 +            was_missed[i]   = calloc(shadow->ram_regions[i].size / PAGE, 1);
@@ -234,6 +298,10 @@ index 0000000000..9e82b88fcd
 +
 +    checked_pages += checked;
 +    spent_us += now_us() - begin;
++    if (test_run && run == test_run) {
++        missed++;
++        fresh++;
++    }
 +    if (missed) {
 +        bad_runs++;
 +        bad_pages += missed;

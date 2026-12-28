@@ -4,8 +4,8 @@
 #   swarm_host.sh setup   install and build everything, then test Nyx with short campaigns
 #   swarm_host.sh pilot   1 trial x 3 arms x 1 h
 #   swarm_host.sh main    8 trials x 3 arms x 6 h
-#   swarm_host.sh restore-test   25 min: does Nyx miss pages when it restores a snapshot?
-#   swarm_host.sh overnight   the restore test, then 4 trials x 2 arms x 1 h in ~/swarm/verified
+#   swarm_host.sh restore-test   5 min: is a VM replaced when a snapshot restore misses pages?
+#   swarm_host.sh overnight   the restore test, then 4 trials x 2 arms x 1 h in ~/swarm/overnight
 #   swarm_host.sh resume NAME   test VM recovery, then finish ~/swarm/NAME
 #
 # Run it inside tmux. Every step can be repeated; finished work is skipped.
@@ -63,6 +63,20 @@ patch_once() {
     git -C "$dir" apply --reverse --check "$patch" 2>/dev/null || git -C "$dir" apply "$patch"
 }
 
+# Whether the build that wrote this stamp used another version of the patch.
+outdated() {
+    [ "$(cat "$1" 2>/dev/null)" != "$(sha256sum <"$2")" ]
+}
+
+# Applies a patch in place of an earlier version of it.
+repatch() {
+    local dir="$1" patch="$2" file
+    for file in $(git -C "$dir" apply --numstat "$patch" | cut -f3); do
+        git -C "$dir" checkout -q -- "$file" 2>/dev/null || rm -f "$dir/$file"
+    done
+    git -C "$dir" apply "$patch"
+}
+
 build() {
     step "Fetching smite and AFL++"
     checkout "$SMITE" https://github.com/donihyun/smite.git "$SMITE_COMMIT"
@@ -72,10 +86,11 @@ build() {
         step "Building AFL++"
         make -C "$AFL" -j"$(nproc)" all
     fi
-    if ! grep -q NYX_RECOVERED "$AFL/afl-fuzz"; then
-        step "Patching AFL++ to replace hung VMs"
-        patch_once "$AFL" "$HERE/swarm-patches/aflpp.patch"
+    if outdated "$AFL/aflpp.patched" "$HERE/swarm-patches/aflpp.patch"; then
+        step "Patching AFL++ to replace broken VMs"
+        repatch "$AFL" "$HERE/swarm-patches/aflpp.patch"
         make -C "$AFL" -j"$(nproc)" afl-fuzz
+        sha256sum <"$HERE/swarm-patches/aflpp.patch" >"$AFL/aflpp.patched"
     fi
     if [ ! -e "$AFL/libnyx.so" ]; then
         step "Building Nyx"
@@ -90,11 +105,11 @@ build() {
         touch "$AFL/libnyx.patched"
     fi
 
-    if [ ! -e "$AFL/qemu-nyx.patched" ]; then
+    if outdated "$AFL/qemu-nyx.patched" "$HERE/swarm-patches/qemu-nyx.patch"; then
         step "Patching QEMU-Nyx to verify snapshot restores, a few minutes"
-        patch_once "$AFL/nyx_mode/QEMU-Nyx" "$HERE/swarm-patches/qemu-nyx.patch"
+        repatch "$AFL/nyx_mode/QEMU-Nyx" "$HERE/swarm-patches/qemu-nyx.patch"
         (cd "$AFL/nyx_mode/QEMU-Nyx" && NO_LTO=1 ./compile_qemu_nyx.sh static) >"$ROOT/qemu-build.log" 2>&1
-        touch "$AFL/qemu-nyx.patched"
+        sha256sum <"$HERE/swarm-patches/qemu-nyx.patch" >"$AFL/qemu-nyx.patched"
     fi
 
     step "Building smitebot and the mutator"
@@ -149,10 +164,10 @@ resume() {
 restore_test() {
     build
     enable_kvm_backdoor
-    step "Testing snapshot restores, about 30 minutes"
+    step "Testing snapshot restores, about 5 minutes"
     rm -rf "$ROOT/restore-test"
     python3 "$HERE/swarm_experiment.py" run --out "$ROOT/restore-test" --sharedir "$SHAREDIR" \
-        --afl-dir "$AFL" --smite-dir "$SMITE" --trials 1 --hours "${TEST_HOURS:-0.4}" \
+        --afl-dir "$AFL" --smite-dir "$SMITE" --trials 1 --hours "${TEST_HOURS:-0.05}" \
         --snapshot-seconds 60 --arms base-oneway --test-restore
     step "RESTORE TEST PASSED"
 }
@@ -162,10 +177,10 @@ overnight() {
     # One trial at a time, so that a report exists after every pair.
     local trial
     for trial in 1 2 3 4; do
-        experiment "$ROOT/verified" --trials "$trial" --hours "${HOURS_EACH:-1}" --arms base-oneway,swarm-oneway ||
+        experiment "$ROOT/overnight" --trials "$trial" --hours "${HOURS_EACH:-1}" --arms base-oneway,swarm-oneway ||
             echo "Trial $trial is incomplete"
     done
-    step "DONE. Report: $ROOT/verified/report.md"
+    step "DONE. Report: $ROOT/overnight/report.md"
 }
 
 case "${1:-}" in setup | pilot | main | restore-test | overnight) ;; resume) [ -n "${2:-}" ] || { echo "resume needs a name"; exit 1; } ;; *) sed -n '2,17s/^# \{0,1\}//p' "$0"; exit 1 ;; esac

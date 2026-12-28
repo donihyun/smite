@@ -1,5 +1,5 @@
 diff --git a/src/afl-forkserver.c b/src/afl-forkserver.c
-index 2f76c97..3ebe51a 100644
+index 2f76c97..733948b 100644
 --- a/src/afl-forkserver.c
 +++ b/src/afl-forkserver.c
 @@ -181,6 +181,9 @@ fail:
@@ -12,7 +12,11 @@ index 2f76c97..3ebe51a 100644
  void afl_nyx_runner_kill(afl_forkserver_t *fsrv) {
  
    if (fsrv->nyx_mode) {
-@@ -1141,6 +1144,8 @@ void afl_fsrv_start(afl_forkserver_t *fsrv, char **argv,
+@@ -1138,9 +1141,12 @@ void afl_fsrv_start(afl_forkserver_t *fsrv, char **argv,
+     switch (fsrv->nyx_handlers->nyx_exec(fsrv->nyx_runner)) {
+ 
+       case Abort:
++        if (nyx_recovering) { return; }
          NYX_PRE_FATAL(fsrv, "Error: Nyx abort occurred...");
          break;
        case IoError:
@@ -21,7 +25,7 @@ index 2f76c97..3ebe51a 100644
          NYX_PRE_FATAL(fsrv, "Error: QEMU-Nyx has died...");
          break;
        case Error:
-@@ -2659,6 +2664,67 @@ static inline void afl_fsrv_persistent_record_reset(afl_forkserver_t *fsrv) {
+@@ -2659,6 +2665,71 @@ static inline void afl_fsrv_persistent_record_reset(afl_forkserver_t *fsrv) {
  
  #endif
  
@@ -30,7 +34,8 @@ index 2f76c97..3ebe51a 100644
 +   root snapshot. The input and the aux buffer (which holds the last crash
 +   report) of the lost execution are kept in <workdir>/hang_<id>_<n>_*. */
 +
-+static void nyx_recover(afl_forkserver_t *fsrv, volatile u8 *stop_soon_p) {
++static void nyx_recover(afl_forkserver_t *fsrv, volatile u8 *stop_soon_p,
++                        enum NyxReturnValue reason) {
 +
 +  static u32  recovered = 0;
 +  static char no_arg[] = "";
@@ -43,6 +48,7 @@ index 2f76c97..3ebe51a 100644
 +  /* A parent would boot again and wipe the workdir the others still use. */
 +  fsrv->nyx_parent = false;
 +  nyx_recovering = 1;
++  unsetenv("NYX_TEST_MISS");
 +
 +  do {
 +
@@ -65,7 +71,8 @@ index 2f76c97..3ebe51a 100644
 +
 +    }
 +
-+    WARNF("NYX_RECOVERED: replacing a hung QEMU-Nyx, kept %s", kept_input);
++    WARNF("NYX_RECOVERED: replacing a QEMU-Nyx that %s, kept %s",
++          reason == Abort ? "aborted (NYX_ABORTED)" : "hung or gave up", kept_input);
 +    ck_free(kept_aux);
 +    ck_free(kept_input);
 +
@@ -73,9 +80,10 @@ index 2f76c97..3ebe51a 100644
 +
 +    /* The replacement can hang in its first run, too. */
 +
-+  } while (!*stop_soon_p &&
++    if (*stop_soon_p) { break; }
++    reason = fsrv->nyx_handlers->nyx_exec(fsrv->nyx_runner);
 +
-+           fsrv->nyx_handlers->nyx_exec(fsrv->nyx_runner) == IoError);
++  } while (reason == IoError || reason == Abort);
 +
 +  nyx_recovering = 0;
 +  ck_free(workdir);
@@ -89,14 +97,22 @@ index 2f76c97..3ebe51a 100644
  /* Execute target application, monitoring for timeouts. Return status
     information. The called program will update afl->fsrv->trace_bits. */
  
-@@ -2731,7 +2797,12 @@ fsrv_run_result_t __attribute__((hot)) afl_fsrv_run_target(
+@@ -2723,7 +2794,6 @@ fsrv_run_result_t __attribute__((hot)) afl_fsrv_run_target(
+         FATAL("FixMe: Nyx InvalidWriteToPayload handler is missing");
+         break;
+       case Abort:
+-        FATAL("Error: Nyx abort occurred...");
+       case IoError:
+         if (*stop_soon_p) {
+ 
+@@ -2731,7 +2801,12 @@ fsrv_run_result_t __attribute__((hot)) afl_fsrv_run_target(
  
          } else {
  
 -          FATAL("Error: QEMU-Nyx has died...");
 +          /* Report a timeout without coverage, so nothing is derived from the
 +             lost execution. */
-+          nyx_recover(fsrv, stop_soon_p);
++          nyx_recover(fsrv, stop_soon_p, ret_val);
 +          last_timeout_value = 0;
 +          memset(fsrv->trace_bits, 0, fsrv->map_size);
 +          return FSRV_RUN_TMOUT;
