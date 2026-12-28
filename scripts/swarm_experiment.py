@@ -543,6 +543,9 @@ def cmd_analyze(args):
             if not d.exists():
                 continue
             curve, union = coverage_curve(d)
+            # Snapshots go on while the main replays the queues after the end. The
+            # one named after the end is taken last, so it has the final coverage.
+            curve = [point for point in curve if point[0] <= end]
             stats = [read_stats(d / "afl-out" / str(r) / "fuzzer_stats") for r in range(runners)]
             execs = sum(int(s["execs_done"]) for s in stats)
             data[trial_dir.name, arm] = {
