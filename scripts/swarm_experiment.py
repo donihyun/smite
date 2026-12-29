@@ -440,6 +440,7 @@ def cmd_run(args):
         (seeds / "seed0").write_bytes(b"\x00")
 
     plan = make_plan(args.trials, args.runners, args.seed, args.arms)
+    plan = [c for c in plan if c["trial"] >= args.first_trial]
     for i, campaign in enumerate(plan, 1):
         final_dir = args.out / f"trial-{campaign['trial']:02d}" / campaign["arm"]
         name = f"[{i}/{len(plan)}] trial {campaign['trial']} {campaign['arm']}"
@@ -691,6 +692,7 @@ def main():
     run.add_argument("--skip-preflight", action="store_true", help=argparse.SUPPRESS)
     run.set_defaults(func=cmd_run)
 
+    run.add_argument("--first-trial", type=int, default=1, help="skip the trials before this one, to continue another run")
     analyze = sub.add_parser("analyze", help="write report.md, curves.csv and coverage.png")
     analyze.add_argument("--out", required=True, type=Path)
     analyze.set_defaults(func=cmd_analyze)
