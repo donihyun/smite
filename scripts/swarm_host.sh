@@ -7,6 +7,7 @@
 #   swarm_host.sh restore-test   5 min: is a VM replaced when a snapshot restore misses pages?
 #   swarm_host.sh overnight   the restore test, then 4 trials x 2 arms x 1 h in ~/swarm/overnight
 #   swarm_host.sh more   the restore test, then 8 more of the overnight trials in ~/swarm/more
+#   swarm_host.sh steal-off   the restore test, then one more trial in ~/swarm/steal-off to count replaced VMs
 #   swarm_host.sh resume NAME   test VM recovery, then finish ~/swarm/NAME
 #
 # Run it inside tmux. Every step can be repeated; finished work is skipped.
@@ -177,7 +178,7 @@ pairs() {
     step "DONE. Report: $ROOT/$1/report.md"
 }
 
-case "${1:-}" in setup | pilot | main | restore-test | overnight | more) ;; resume) [ -n "${2:-}" ] || { echo "resume needs a name"; exit 1; } ;; *) sed -n '2,18s/^# \{0,1\}//p' "$0"; exit 1 ;; esac
+case "${1:-}" in setup | pilot | main | restore-test | overnight | more | steal-off) ;; resume) [ -n "${2:-}" ] || { echo "resume needs a name"; exit 1; } ;; *) sed -n '2,18s/^# \{0,1\}//p' "$0"; exit 1 ;; esac
 
 mkdir -p "$ROOT"
 if [ -z "${SWARM_IN_GROUPS:-}" ]; then
@@ -205,4 +206,5 @@ case "$1" in
     restore-test) restore_test ;;
     overnight) restore_test; pairs overnight 1 4 ;;
     more) restore_test; pairs more 5 12 ;;
+    steal-off) restore_test; pairs steal-off 13 13 ;;
 esac
