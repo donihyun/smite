@@ -8,7 +8,7 @@
 #   swarm_host.sh overnight   the restore test, then 4 trials x 2 arms x 1 h in ~/swarm/overnight
 #   swarm_host.sh more   the restore test, then 8 more of the overnight trials in ~/swarm/more
 #   swarm_host.sh steal-off   the restore test, then one more trial in ~/swarm/steal-off to count replaced VMs
-#   swarm_host.sh long   the restore test, then 6 trials x 2 arms x 6 h in ~/swarm/long (about 3 days)
+#   swarm_host.sh long   the restore test, then 8 trials x 2 arms x 6 h in ~/swarm/long (about 4 days)
 #   swarm_host.sh resume NAME   test VM recovery, then finish ~/swarm/NAME
 #
 # Run it inside tmux. Every step can be repeated; finished work is skipped.
@@ -208,6 +208,6 @@ case "$1" in
     overnight) restore_test; pairs overnight 1 4 ;;
     more) restore_test; pairs more 5 12 ;;
     steal-off) restore_test; pairs steal-off 13 13 ;;
-    # With seed 200 each arm goes first in 3 of the 6 pairs.
-    long) restore_test; HOURS_EACH="${HOURS_EACH:-6}" SEED="${SEED:-200}" pairs long 1 6 ;;
+    # With seed 212 each arm goes first in 4 of the 8 pairs.
+    long) restore_test; HOURS_EACH="${HOURS_EACH:-6}" SEED="${SEED:-212}" pairs long 1 8 ;;
 esac
