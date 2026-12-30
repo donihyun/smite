@@ -265,7 +265,7 @@ def check_runners(args, work, procs, elapsed):
         # The main replays the secondaries' queues after -V (AFL_FINAL_SYNC),
         # and AFL++ need not update its files while it does.
         if r == 0 and elapsed > args.hours * 3600:
-            limit = 3600
+            limit = max(3600, args.hours * 1800)
         else:
             limit = args.stall_seconds
         files = [work / "afl-out" / str(r) / f for f in ("fuzzer_stats", "plot_data")]
